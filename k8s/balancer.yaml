@@ -16,6 +16,10 @@ spec:
       containers:
       - name: balancer
         image: maprox/pipe
+        # явно: с незафиксированным тегом политика и так Always, но как только
+        # в манифесте пропишут version-тег или digest, без этого поля Kubernetes
+        # возьмёт IfNotPresent и раскатка перестанет подтягивать новую сборку
+        imagePullPolicy: Always
         command: ["python3", "balancer.py", "-l", "stdout"]
         env:
         - name: PIPE_ENVIRONMENT
@@ -53,10 +57,45 @@ spec:
           value: "6379"
         - name: REDIS_PASS
           value: ""
+        # Ограничители памяти балансировщика (см. conf/pipe.conf [balancer]).
+        # optional: true -> если ключа нет в ConfigMap, берётся дефолт из образа
+        - name: BALANCER_PREFETCH_COUNT
+          valueFrom:
+            configMapKeyRef:
+              name: pipe-config
+              key: BALANCER_PREFETCH_COUNT
+              optional: true
+        - name: BALANCER_SIGNAL_PREFETCH_COUNT
+          valueFrom:
+            configMapKeyRef:
+              name: pipe-config
+              key: BALANCER_SIGNAL_PREFETCH_COUNT
+              optional: true
+        - name: BALANCER_BUFFER_LIMIT_PER_UID
+          valueFrom:
+            configMapKeyRef:
+              name: pipe-config
+              key: BALANCER_BUFFER_LIMIT_PER_UID
+              optional: true
+        - name: BALANCER_BUFFER_LIMIT_TOTAL
+          valueFrom:
+            configMapKeyRef:
+              name: pipe-config
+              key: BALANCER_BUFFER_LIMIT_TOTAL
+              optional: true
         resources:
           requests:
             memory: "128Mi"
             cpu: "100m"
           limits:
+            # Оставлено 256Mi: буфер теперь конечен. Числа - вывод из факта
+            # аварии, не замер из репозитория: 33529 пакетов весят 28 MiB в
+            # брокере (875 Б/пакет) и убили pod на 256Mi, т.е. ~7.8 KiB на
+            # пакет в памяти процесса; по замерам приёмки RSS ~9.5 KiB/пакет
+            # (2000 пакетов = 18 MiB RSS против 6.9 MiB по tracemalloc), худший
+            # случай процесса ~44 MiB (26 MiB база + 18 MiB буфер). Запас ~5x:
+            # упирался не лимит, а бесконечный буфер, поэтому requests/limits
+            # не меняются. Не ограничено остаётся только число очередей в
+            # self._queues (~0.5 KiB на uid) - см. k8s/README.md.
             memory: "256Mi"
             cpu: "200m"

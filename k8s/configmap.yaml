@@ -7,3 +7,11 @@ data:
   PIPE_ENVIRONMENT: "prod"
   PIPE_HOSTNAME: "trx.maprox.net"
   PIPE_HOSTIP: "85.236.191.94"
+  # Ограничители памяти балансировщика. Читаются при старте процесса, поэтому
+  # правка здесь требует kubectl -n o2 rollout restart deployment/pipe-balancer
+  # (на живую pod их не подхватит). Значения совпадают с дефолтами из
+  # conf/pipe.conf - правка нужна только для отладки без пересборки образа.
+  BALANCER_PREFETCH_COUNT: "100"
+  BALANCER_SIGNAL_PREFETCH_COUNT: "50"
+  BALANCER_BUFFER_LIMIT_PER_UID: "100"
+  BALANCER_BUFFER_LIMIT_TOTAL: "2000"

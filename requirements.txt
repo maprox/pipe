@@ -1,2 +1,12 @@
-kombu>=2.0
+# Версии зафиксированы, а не ">=2.0": ограничение памяти балансировщика держится
+# на API Consumer(prefetch_count) -> basic_qos и Message.requeue() (kombu/messaging.py,
+# kombu/message.py). Собран образ в python:3.9-slim, поэтому взяты ровно те версии,
+# которые реально стоят в проде (проверено в поде pipe-galileo, там же образ maprox/pipe):
+#   python 3.9.23, kombu 5.5.4, amqp 5.3.1, vine 5.1.0, redis 6.4.0
+# kombu 5.5.4 требует Python >=3.8 (у kombu 5.7 уже >=3.10, в 3.9 он не ставится),
+# vine==5.1.0 приходит зависимостью самого kombu.
+# В PyPI проект py-amqp публикуется под именем amqp.
+kombu==5.5.4
+amqp==5.3.1
+# redis намеренно оставлен как есть - его пининг вне рамок этой правки
 redis>=2.0

@@ -1,0 +1,6 @@
+# conf/pipe.conf и kernel/config.py исторически хранятся в репозитории с CRLF
+# (git show master:conf/pipe.conf). Без этой метки git считает CR в конце строки за
+# trailing whitespace, и любой diff в этих файлах ругается: git diff --check,
+# git apply --check, pre-commit hooks. Переводы строк при этом не меняются.
+conf/pipe.conf whitespace=cr-at-eol
+kernel/config.py whitespace=cr-at-eol

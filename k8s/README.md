@@ -165,6 +165,67 @@ kubectl exec -it <pod-name> -n o2 -- nc -zv rabbitmq 5672
 kubectl exec -it <pod-name> -n o2 -- env | grep -E "(REDIS_HOST|REDIS_PORT|REDIS_PASS|AMQP_HOST|AMQP_PORT|AMQP_USERNAME|AMQP_PASSWORD)"
 ```
 
+## 🏗 Откуда берётся образ и как он попадает в кластер
+
+- Образ `maprox/pipe` собирается **автоматической сборкой Docker Hub** из
+  `github.com/maprox/pipe` (ветка `master`): в API репозитория стоит
+  `is_automated: true`, среди тегов есть `latest` и short-SHA коммита
+  (`49dff1b`), а в репозитории нет ни одного CI-файла (`.github/`,
+  `.forgejo/`, `.gitlab-ci.yml`, `Jenkinsfile`, `.woodpecker*` - пусто;
+  `.travis.yml` устарел и сборку не запускает).
+- Деплой ссылается на **незафиксированный** тег `maprox/pipe` при
+  `imagePullPolicy: Always`, поэтому мердж в `master` меняет поведение пода
+  при ближайшем рестарте, без явного релиза. Тот же образ использует
+  `pipe-galileo`.
+- Раскатка (вручную, у того, кто имеет доступ к кластеру):
+
+```bash
+# 1. дождаться сборки на Hub (тег latest должен получить новый digest)
+curl -s https://hub.docker.com/v2/repositories/maprox/pipe/tags/latest \
+  | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["digest"], d["tag_last_pushed"])'
+
+# 2. применить манифесты и перезапустить
+kubectl apply -f k8s/configmap.yaml -f k8s/balancer.yaml
+kubectl -n o2 rollout restart deployment/pipe-balancer
+
+# 3. откат - вернуть предыдущий digest (rollout undo не помогает: тег moving)
+kubectl -n o2 set image deployment/pipe-balancer balancer=maprox/pipe@sha256:<digest>
+```
+
+## 📏 Как проверить ограничители памяти балансировщика
+
+Сравниваются два числа до и после раскатки: глубина очереди и RSS пода.
+Для ориентира - замеры 2026.12.24 до фикса: `messages_unacknowledged` равнялся
+всему содержимому очереди (33529 пакетов, 28 MiB в брокере), под умирал по
+OOMKilled через 17-19 секунд, `restartCount` = 1972.
+
+```bash
+# 1) очередь устройств: ready/unacknowledged/consumers + память в брокере
+kubectl -n o2 exec rabbitmq-0 -- rabbitmqctl list_queues \
+  name messages messages_unacknowledged consumers memory \
+  | grep prod.mon.device.packet
+
+# 2) RSS пода (ожидание - плато ~30-60 MiB, а не линейный рост до 256 MiB)
+kubectl -n o2 top pod -l app=pipe-balancer
+kubectl -n o2 exec deploy/pipe-balancer -- sh -c \
+  'cat /sys/fs/cgroup/memory.current 2>/dev/null || cat /sys/fs/cgroup/memory/memory.usage_in_bytes'
+
+# 3) рестарты и причина смерти контейнера (OOMKilled быть не должно)
+kubectl -n o2 get pod -l app=pipe-balancer -o jsonpath='{.items[*].status.containerStatuses[0].restartCount}{"\n"}'
+kubectl -n o2 get pod -l app=pipe-balancer -o jsonpath='{.items[*].status.containerStatuses[0].lastState.terminated.reason}{"\n"}'
+```
+
+Ожидание: `messages_unacknowledged` по каждой очереди устройства не выше
+`BALANCER_PREFETCH_COUNT` (100) - остальной бэклог остаётся в `messages`, то есть
+в брокере, а не в памяти пода.
+
+Раз в минуту балансировщик пишет в лог строку
+`ReceiverThread::Buffered <N> packet(s) for <M> device(s), requeued: ...` -
+по ней видно, что буфер держится на уровне лимита. Если появляется
+`WARNING: Buffer overflow ... packet requeued`, низ (`mon.device.packet.receive`
+и последующая обработка) не успевает разбирать пакеты: лимиты тогда крутят не
+вверх, а чинят потребителей.
+
 ## 📚 Дополнительные ресурсы
 
 - [Kubernetes Documentation](https://kubernetes.io/docs/)

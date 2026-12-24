@@ -7,3 +7,10 @@ data:
   PIPE_ENVIRONMENT: "prod"
   PIPE_HOSTNAME: "trx.maprox.net"
   PIPE_HOSTIP: "85.236.191.94"
+  # Ограничители памяти балансировщика. Можно менять на живую и делать
+  # rollout restart deployment/pipe-balancer; значения совпадают с дефолтами
+  # из conf/pipe.conf, правка здесь нужна только для отладки без пересборки.
+  BALANCER_PREFETCH_COUNT: "100"
+  BALANCER_SIGNAL_PREFETCH_COUNT: "50"
+  BALANCER_BUFFER_LIMIT_PER_UID: "100"
+  BALANCER_BUFFER_LIMIT_TOTAL: "2000"

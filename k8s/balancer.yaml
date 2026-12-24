@@ -53,10 +53,41 @@ spec:
           value: "6379"
         - name: REDIS_PASS
           value: ""
+        # Ограничители памяти балансировщика (см. conf/pipe.conf [balancer]).
+        # optional: true -> если ключа нет в ConfigMap, берётся дефолт из образа
+        - name: BALANCER_PREFETCH_COUNT
+          valueFrom:
+            configMapKeyRef:
+              name: pipe-config
+              key: BALANCER_PREFETCH_COUNT
+              optional: true
+        - name: BALANCER_SIGNAL_PREFETCH_COUNT
+          valueFrom:
+            configMapKeyRef:
+              name: pipe-config
+              key: BALANCER_SIGNAL_PREFETCH_COUNT
+              optional: true
+        - name: BALANCER_BUFFER_LIMIT_PER_UID
+          valueFrom:
+            configMapKeyRef:
+              name: pipe-config
+              key: BALANCER_BUFFER_LIMIT_PER_UID
+              optional: true
+        - name: BALANCER_BUFFER_LIMIT_TOTAL
+          valueFrom:
+            configMapKeyRef:
+              name: pipe-config
+              key: BALANCER_BUFFER_LIMIT_TOTAL
+              optional: true
         resources:
           requests:
             memory: "128Mi"
             cpu: "100m"
           limits:
+            # Оставлено 256Mi: буфер теперь конечен. Худший случай -
+            # bufferLimitTotal = 2000 пакетов x ~6 KiB = 12 MiB плюс ~25 MiB
+            # базового RSS процесса и соединения kombu. До фикса в буфере без
+            # лимита лежало 33529 пакетов, что и упиралось в 256Mi за ~19 с.
+            # Если захотим запас - поднимать здесь и в requests.memory.
             memory: "256Mi"
             cpu: "200m"

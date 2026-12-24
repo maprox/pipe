@@ -165,7 +165,7 @@ class PacketReceiveBalancer:
             log.debug('%s:: < Signal for %s', threadName, uid)
             if uid:
                 self._receiveManager.checkListeningForQueue(uid)
-                self._receiveManager.messageReceived(uid)
+                self._receiveManager.messageReceived(uid, body.get('time'))
         except Exception as E:
             log.error('%s::%s', threadName, E)
         message.ack()
@@ -190,9 +190,15 @@ class PacketReceiveManager:
         defaults the per device cap is a disabled default (prefetchCount ==
         bufferLimitPerUid, so the broker stops delivering earlier); the total
         cap is the one that can actually fire.
-    """
+     At most one packet per device is on the way downstream at a time, and it
+     lives in self._inFlight (timed by self._messagesLocks), NOT at the head of
+     the buffer deque. While it was in both places, a timed out lock resent the
+     head of the deque and the answer to it moved that same packet out and sent
+     it again - one packet reached the worker thousands of times (#4411).
+     """
     _queues = None
     _messages = None
+    _inFlight = None
     _queuesListNew = None
     _bufferLock = None
 
@@ -203,6 +209,8 @@ class PacketReceiveManager:
         self._queues = {}
         self._messages = {}
         self._messagesLocks = {}
+        # uid -> the one packet handed downstream and not confirmed yet
+        self._inFlight = {}
         self._queuesListNew = []
         # self._messages is written by ReceiverThread and drained by
         # SignalResponseThread, so it needs a real lock (the old
@@ -313,7 +321,10 @@ class PacketReceiveManager:
         reason = None
         with self._bufferLock:
             buffer = self._messages.get(uid)
-            size = len(buffer) if buffer is not None else 0
+            # the packet in the in-flight slot of this device counts too: it is
+            # still unacknowledged and still held in memory
+            size = (len(buffer) if buffer is not None else 0) + \
+                (1 if uid in self._inFlight else 0)
             if size >= conf.balancerBufferLimitPerUid:
                 reason = 'per device limit (%s) reached' % \
                     conf.balancerBufferLimitPerUid
@@ -339,10 +350,11 @@ class PacketReceiveManager:
         # Which branch is reached: with the defaults bufferLimitPerUid equals
         # prefetchCount, so the per device branch is a disabled default - the
         # broker never delivers the (limit + 1)-th unacknowledged packet into
-        # the queue in the first place (ack happens after popleft and
-        # broker.send, so unacknowledged >= buffered). It comes to life only
-        # when BALANCER_PREFETCH_COUNT is raised above bufferLimitPerUid. What
-        # can really fire is the total limit: 20 devices x 100 packets each.
+        # the queue in the first place (ack happens after the answer releases
+        # the in-flight slot, so unacknowledged >= buffered). It comes to life
+        # only when BALANCER_PREFETCH_COUNT is raised above
+        # bufferLimitPerUid. What can really fire is the total limit: 20
+        # devices x 100 packets each.
         # A requeued packet is redelivered immediately, so an overflow under
         # the total limit spins as a requeue loop limited only by the broker
         # round trip and cpu: 200m of the pod. Cancelling the consumer of the
@@ -381,11 +393,13 @@ class PacketReceiveManager:
         with self._bufferLock:
             devices = len(self._messages)
             buffered = self._bufferedCount
+            inFlight = len(self._inFlight)
         log.info('ReceiverThread::Buffered %s packet(s) for %s device(s), '
-            'requeued: %s, listening queues: %s, prefetch: %s, limits: %s/%s',
+            'requeued: %s, listening queues: %s, prefetch: %s, limits: %s/%s, '
+            'in flight: %s',
             buffered, devices, self._requeuedCount, len(self._queues),
             conf.balancerPrefetchCount, conf.balancerBufferLimitPerUid,
-            conf.balancerBufferLimitTotal)
+            conf.balancerBufferLimitTotal, inFlight)
 
     def checkListeningForQueue(self, uid):
         """
@@ -404,75 +418,144 @@ class PacketReceiveManager:
         )
         self._queuesListNew.append(self._queues[uid])
 
-    def sendMessage(self, uid, body = None, ignoreFlag = False):
+    def claimNextLocked(self, uid):
         """
-         Send message to the broker
+         Moves the oldest buffered packet of a device into its in-flight slot
+         and stamps the lock of the device. Call with self._bufferLock held.
+         The packet leaves the deque but stays in _bufferedCount: it is still
+         unacknowledged and still held in memory until messageReceived.
          @param uid: Device identifier
-         @param body: New packet body
-         @param ignoreFlag: Send message even if the checkFile is in progress
+         @return: body to hand to the broker, None when nothing is buffered
+        """
+        buffer = self._messages.get(uid)
+        if not buffer:
+            # nothing to send: release the claim instead of leaving the device
+            # locked, otherwise the next packet waits for the timeout too
+            self._messagesLocks.pop(uid, None)
+            return None
+        entry = buffer.popleft()
+        self._inFlight[uid] = entry
+        self._messagesLocks[uid] = time.time()
+        return entry['body']
+
+    def sendClaimed(self, uid, body):
+        """
+         Passes an already claimed packet to the downstream worker.
+         Call it outside of self._bufferLock: broker.send() opens a connection.
+         @param uid: Device identifier
+         @param body: the packet body returned by claimNextLocked
+        """
+        broker.send([body], 'mon.device.packet.receive')
+        log.debug('ReceiverThread::%s packet has been sent', uid)
+
+    def sendNext(self, uid):
+        """
+         Puts the oldest buffered packet of a device into its free in-flight
+         slot. Does nothing while another packet of the device is on the way.
+         @param uid: Device identifier
+        """
+        with self._bufferLock:
+            if self._inFlight.get(uid) is not None:
+                return
+            packet = self.claimNextLocked(uid)
+        if packet is not None:
+            self.sendClaimed(uid, packet)
+
+    def sendMessage(self, uid, body = None):
+        """
+         Hands one packet of the device to the downstream worker.
+
+         A device keeps at most one packet in flight, in self._inFlight:
+          - the slot is free - the oldest buffered packet is claimed for it;
+          - the slot is taken and the answer is younger than
+            QUEUE_MAX_TIMEOUT - nothing is sent, the packet waits;
+          - the slot is taken and the answer looks lost - that SAME packet is
+            put on the wire again, and the buffer is not touched.
+         The timed out branch used to read buffer[0] and send it without
+         removing it, while the answer to that packet popped it and sent it
+         once more: one packet reached the worker thousands of times (#4411).
+         @param uid: Device identifier
+         @param body: the packet that made this call worth making; which
+                      packet goes downstream is decided by the slot/buffer
         """
         threadName = 'ReceiverThread'
         if not body:
             with self._bufferLock:
                 self._messagesLocks.pop(uid, None)
+                self._inFlight.pop(uid, None)
             log.debug('%s::%s lock file cleared', threadName, uid)
             return
 
-        # "A packet of this device is already on the way downstream": the flag
-        # lives in _messagesLocks, which both ReceiverThread and
-        # SignalResponseThread read and write, so the whole check-and-set runs
-        # under the buffer lock. Without it both threads could see an unlocked
-        # device and send two packets downstream at once.
+        # "a packet of this device is already on the way" is a fact about the
+        # in-flight slot, its timestamp alone only says how long we have been
+        # waiting for the answer. Both are written by ReceiverThread and read
+        # by SignalResponseThread, so the whole check-and-claim runs under the
+        # buffer lock; without it both threads could see a free device and
+        # send two packets downstream at once.
         currentTime = time.time()
         unlockedByTimeout = False
         with self._bufferLock:
-            isLocked = uid in self._messagesLocks and not ignoreFlag
-            if isLocked:
-                lockTime = self._messagesLocks[uid]
-                isLocked = currentTime - lockTime < QUEUE_MAX_TIMEOUT
-                if not isLocked:
-                    unlockedByTimeout = True
-                    # the lock is stale: send the oldest buffered packet
-                    buffer = self._messages.get(uid)
-                    if buffer:
-                        body = buffer[0]['body']
-            if not isLocked:
+            inFlight = self._inFlight.get(uid)
+            if inFlight is None:
+                packet = self.claimNextLocked(uid)
+            elif currentTime - self._messagesLocks.get(uid, 0) \
+                    >= QUEUE_MAX_TIMEOUT:
+                # the answer to this exact packet is missing, so this packet is
+                # the one to try again - never one that is still waiting
+                packet = inFlight['body']
                 self._messagesLocks[uid] = currentTime
+                unlockedByTimeout = True
+            else:
+                log.debug('%s::%s is locked!', threadName, uid)
+                return
         if unlockedByTimeout:
             log.debug('%s::%s is unlocked by timeout!', threadName, uid)
-        if isLocked:
-            log.debug('%s::%s is locked!', threadName, uid)
+        if packet is None:
+            log.debug('%s::%s has no buffered packet', threadName, uid)
             return
         # outside the lock: broker.send() opens a new connection each call
-        broker.send([body], 'mon.device.packet.receive')
-        log.debug('%s::%s packet has been sent', threadName, uid)
+        self.sendClaimed(uid, packet)
 
-    def messageReceived(self, uid):
+    def messageReceived(self, uid, responseTime = None):
         """
-         Mark first message from queue as received and send next
+         Confirms that the packet in flight of a device reached the worker,
+         acknowledges it and moves the next buffered one into the free slot.
          @param uid: Device identifier
+         @param responseTime: 'time' of the answered packet, when the answer
+                      carries one. o2-web answers with the uid only
+                      (jobs/mon/device.php::sendPacketResponse), which means
+                      "the packet in flight"; an answer that names another
+                      packet is a late duplicate and does not move the queue.
         """
-        first = None
-        nextBody = None
+        threadName = 'SignalResponseThread'
+        released = None
         with self._bufferLock:
-            buffer = self._messages.get(uid)
-            if buffer:
-                first = buffer.popleft()
+            inFlight = self._inFlight.get(uid)
+            if inFlight is not None and responseTime and \
+                    inFlight['body'].get('time') != responseTime:
+                log.debug('%s::%s answer for %s is late, %s is in flight',
+                    threadName, uid, responseTime,
+                    inFlight['body'].get('time'))
+            elif inFlight is not None:
+                released = self._inFlight.pop(uid)
+                self._messagesLocks.pop(uid, None)
+                # this is the only place a packet leaves the balancer memory
                 self._bufferedCount -= 1
-                if buffer:
-                    nextBody = buffer[0]['body']
             # a drained device does not need a buffer entry anymore
             if uid in self._messages and not self._messages[uid]:
                 del self._messages[uid]
-        if nextBody:
-            log.debug('Got next message for %s: %s', uid, nextBody['time'])
+        if released:
+            log.debug('Got answer for %s: %s', uid, released['body']['time'])
         else:
             log.debug('Empty queue for %s', uid)
-        self.sendMessage(uid, nextBody, True)
+        # the answer also says the worker is free again, so a stray or late one
+        # unsticks a device with a full buffer; sendNext leaves a packet
+        # that is still in flight alone, it does not repeat it
+        self.sendNext(uid)
         # acknowledging happens only after the packet was passed downstream,
         # so the queue keeps its data if this pod dies
-        if first:
-            first['message'].ack()
+        if released:
+            released['message'].ack()
 
 # --------------------------------------------------------------------
 

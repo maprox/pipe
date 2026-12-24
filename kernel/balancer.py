@@ -185,8 +185,11 @@ class PacketReceiveManager:
         balancerPrefetchCount unacknowledged packets in this process;
       - balancerBufferLimitPerUid / balancerBufferLimitTotal: hard cap of
         self._messages. When it is reached, the incoming packet is put back
-        into its queue (basic_nack requeue=True) instead of being buffered,
-        so the backlog stays on the broker and the pod does not OOM.
+        into its queue (basic_reject requeue=True) instead of being buffered,
+        so the backlog stays on the broker and the pod does not OOM. With the
+        defaults the per device cap is a disabled default (prefetchCount ==
+        bufferLimitPerUid, so the broker stops delivering earlier); the total
+        cap is the one that can actually fire.
     """
     _queues = None
     _messages = None
@@ -290,7 +293,12 @@ class PacketReceiveManager:
             log.debug('%s::Packet %s added %s', threadName, body['time'], uid)
             self.sendMessage(uid, body)
         except Exception as E:
-            log.error('%s::%s', threadName, E)
+            # The packet is acknowledged here, that is dropped: it is the
+            # existing behaviour (a duplicate downstream is worse than a lost
+            # packet, a separate decision), so at least make every loss
+            # visible instead of logging the exception alone.
+            log.warning('%s::%s - packet is acknowledged and dropped, uid: %s, '
+                'body: %s', threadName, E, uid, str(body)[:120])
             message.ack()
 
     def storeMessage(self, uid, body, message):
@@ -323,17 +331,35 @@ class PacketReceiveManager:
         if reason is None:
             return True
 
-        # The packet is NOT acknowledged and NOT dropped: basic_nack with
+        # The packet is NOT acknowledged and NOT dropped: basic_reject with
         # requeue=True puts it back into its own queue, so the backlog stays
         # in RabbitMQ (28 MiB for 33.5k packets) instead of this pod (256 MiB
         # limit). Requeued packets are redelivered, no data is lost.
-        self._requeuedCount += 1
+        #
+        # Which branch is reached: with the defaults bufferLimitPerUid equals
+        # prefetchCount, so the per device branch is a disabled default - the
+        # broker never delivers the (limit + 1)-th unacknowledged packet into
+        # the queue in the first place (ack happens after popleft and
+        # broker.send, so unacknowledged >= buffered). It comes to life only
+        # when BALANCER_PREFETCH_COUNT is raised above bufferLimitPerUid. What
+        # can really fire is the total limit: 20 devices x 100 packets each.
+        # A requeued packet is redelivered immediately, so an overflow under
+        # the total limit spins as a requeue loop limited only by the broker
+        # round trip and cpu: 200m of the pod. Cancelling the consumer of the
+        # queue while it overflows is the fix for that, and it is deliberately
+        # not done here (separate change, see the pull request).
         now = time.time()
-        if now - self._lastOverflowLog >= OVERFLOW_LOG_INTERVAL:
-            self._lastOverflowLog = now
+        with self._bufferLock:
+            self._requeuedCount += 1
+            report = now - self._lastOverflowLog >= OVERFLOW_LOG_INTERVAL
+            if report:
+                self._lastOverflowLog = now
+                buffered = self._bufferedCount
+                requeued = self._requeuedCount
+        if report:
             log.warning('%s::Buffer overflow for %s: %s, packet %s requeued '
                 '(buffered: %s, requeued: %s)', threadName, uid, reason,
-                body.get('time'), self._bufferedCount, self._requeuedCount)
+                body.get('time'), buffered, requeued)
         try:
             message.requeue()
         except Exception as E:
@@ -387,27 +413,39 @@ class PacketReceiveManager:
         """
         threadName = 'ReceiverThread'
         if not body:
-            self._messagesLocks.pop(uid, None)
+            with self._bufferLock:
+                self._messagesLocks.pop(uid, None)
             log.debug('%s::%s lock file cleared', threadName, uid)
             return
 
+        # "A packet of this device is already on the way downstream": the flag
+        # lives in _messagesLocks, which both ReceiverThread and
+        # SignalResponseThread read and write, so the whole check-and-set runs
+        # under the buffer lock. Without it both threads could see an unlocked
+        # device and send two packets downstream at once.
         currentTime = time.time()
-        isLocked = uid in self._messagesLocks and not ignoreFlag
-        if isLocked:
-            lockTime = self._messagesLocks[uid]
-            isLocked = currentTime - lockTime < QUEUE_MAX_TIMEOUT
-            if not isLocked:
-                log.debug('%s::%s is unlocked by timeout!', threadName, uid)
-                with self._bufferLock:
+        unlockedByTimeout = False
+        with self._bufferLock:
+            isLocked = uid in self._messagesLocks and not ignoreFlag
+            if isLocked:
+                lockTime = self._messagesLocks[uid]
+                isLocked = currentTime - lockTime < QUEUE_MAX_TIMEOUT
+                if not isLocked:
+                    unlockedByTimeout = True
+                    # the lock is stale: send the oldest buffered packet
                     buffer = self._messages.get(uid)
                     if buffer:
                         body = buffer[0]['body']
-        if not isLocked:
-            self._messagesLocks[uid] = currentTime
-            broker.send([body], 'mon.device.packet.receive')
-            log.debug('%s::%s packet has been sent', threadName, uid)
-        else:
+            if not isLocked:
+                self._messagesLocks[uid] = currentTime
+        if unlockedByTimeout:
+            log.debug('%s::%s is unlocked by timeout!', threadName, uid)
+        if isLocked:
             log.debug('%s::%s is locked!', threadName, uid)
+            return
+        # outside the lock: broker.send() opens a new connection each call
+        broker.send([body], 'mon.device.packet.receive')
+        log.debug('%s::%s packet has been sent', threadName, uid)
 
     def messageReceived(self, uid):
         """

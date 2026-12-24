@@ -16,6 +16,9 @@ spec:
       containers:
       - name: galileo
         image: maprox/pipe
+        # тот же образ, что у pipe-balancer; политика указана явно по той же
+        # причине, что и в balancer.yaml (digest не пиним - отдельное решение)
+        imagePullPolicy: Always
         env:
         - name: PIPE_ENVIRONMENT
           valueFrom:

@@ -16,6 +16,10 @@ spec:
       containers:
       - name: balancer
         image: maprox/pipe
+        # явно: с незафиксированным тегом политика и так Always, но как только
+        # в манифесте пропишут version-тег или digest, без этого поля Kubernetes
+        # возьмёт IfNotPresent и раскатка перестанет подтягивать новую сборку
+        imagePullPolicy: Always
         command: ["python3", "balancer.py", "-l", "stdout"]
         env:
         - name: PIPE_ENVIRONMENT
